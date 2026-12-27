@@ -81,7 +81,7 @@ endforeach
 
 gio = dependency('gio-2.0', version : '>= 2.56')
 gtk = dependency('gtk+-3.0', version : '>= 3.24')
-packagekit = dependency('packagekit-glib2', version : '>= 0.9.1')
+packagekit = dependency('packagekit-glib2', version : '>= 0.9.6')
 libm = cc.find_library('libm', required: false)
 
 if get_option('systemd')

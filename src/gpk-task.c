@@ -408,8 +408,8 @@ gpk_task_simulate_question (PkTask *task, guint request, PkResults *results)
 		      "transaction-flags", &transaction_flags,
 		      NULL);
 
-	/* allow skipping of deps except when we remove other packages */
-	if (role != PK_ROLE_ENUM_REMOVE_PACKAGES) {
+	/* Always review additional changes for removals and offline updates. */
+	if (role != PK_ROLE_ENUM_REMOVE_PACKAGES && !pk_task_get_only_download (task)) {
 		/* have we previously said we don't want to be shown the confirmation */
 		ret = g_settings_get_boolean (priv->settings, GPK_SETTINGS_SHOW_DEPENDS);
 		if (!ret) {
@@ -485,7 +485,8 @@ gpk_task_simulate_question (PkTask *task, guint request, PkResults *results)
 	gpk_dialog_embed_tabbed_widget (GTK_DIALOG(priv->current_window),
 					tabbed_widget);
 
-	gpk_dialog_embed_do_not_show_widget (GTK_DIALOG(priv->current_window), GPK_SETTINGS_SHOW_DEPENDS);
+	if (!pk_task_get_only_download (task))
+		gpk_dialog_embed_do_not_show_widget (GTK_DIALOG(priv->current_window), GPK_SETTINGS_SHOW_DEPENDS);
 	/* TRANSLATORS: this is button text */
 	gtk_dialog_add_button (GTK_DIALOG(priv->current_window), _("Continue"), GTK_RESPONSE_YES);
 

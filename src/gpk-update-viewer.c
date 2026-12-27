@@ -56,6 +56,7 @@ static	PkRestartEnum		 restart_worst = 0;
 #ifdef HAVE_SYSTEMD
 static  SystemdProxy		*proxy = NULL;
 #endif
+static	GCancellable		*download_cancel = NULL;
 static	GCancellable		*cancellable = NULL;
 static	GSettings		*settings = NULL;
 static	GPtrArray		*update_array = NULL;
@@ -359,6 +360,161 @@ gpk_update_viewer_are_all_updates_selected (GtkTreeModel *model)
 	return TRUE;
 }
 
+typedef enum {
+	GPK_OFFLINE_NONE,
+	GPK_OFFLINE_UPDATE,
+	GPK_OFFLINE_OTHER
+} GpkOfflineState;
+
+/* Leave distribution upgrades and other offline updaters alone. */
+static GpkOfflineState
+gpk_offline_state (void)
+{
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *target = g_file_read_link ("/system-update", &error);
+
+	if (g_error_matches (error, G_FILE_ERROR, G_FILE_ERROR_NOENT))
+		return GPK_OFFLINE_NONE;
+	if (g_strcmp0 (target, "/var/lib/PackageKit/prepared-update") == 0)
+		return GPK_OFFLINE_UPDATE;
+	return GPK_OFFLINE_OTHER;
+}
+
+static gboolean
+gpk_offline_schedule (gchar **requested, GCancellable *cancel, GError **error)
+{
+	g_auto(GStrv) prepared = NULL;
+	guint i = 0;
+
+	if (gpk_offline_state () != GPK_OFFLINE_NONE) {
+		g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_BUSY,
+				     _("Another offline operation is already scheduled."));
+		return FALSE;
+	}
+
+	/* PackageKit stores the UpdatePackages input IDs, in order. Never
+	 * trigger an old preparation or a different client's selection. */
+	prepared = pk_offline_get_prepared_ids (error);
+	if (prepared == NULL && error != NULL && *error != NULL)
+		return FALSE;
+	while (requested[i] && prepared && g_strcmp0 (requested[i], prepared[i]) == 0)
+		i++;
+	if (i == 0 || requested[i] || prepared[i]) {
+		g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+				     _("The prepared packages do not match the selection. Please review the updates again."));
+		return FALSE;
+	}
+
+	/* REBOOT is the action after installation, not an immediate restart. */
+	return pk_offline_trigger (PK_OFFLINE_ACTION_REBOOT, cancel, error);
+}
+
+static gboolean
+gpk_offline_cancel (GCancellable *cancel, GError **error)
+{
+	if (gpk_offline_state () != GPK_OFFLINE_UPDATE) {
+		g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+				     _("The scheduled package update has changed."));
+		return FALSE;
+	}
+	return pk_offline_cancel (cancel, error);
+}
+
+static GtkWidget *
+viewer_widget (const gchar *id)
+{
+	return GTK_WIDGET (gtk_builder_get_object (builder, id));
+}
+
+/* A scheduled update is independent of the current list and network state. */
+static gboolean
+show_schedule (void)
+{
+	GpkOfflineState state = gpk_offline_state ();
+	gboolean pending = state != GPK_OFFLINE_NONE;
+	gboolean update = state == GPK_OFFLINE_UPDATE;
+	g_autoptr(GString) list = NULL;
+
+	gtk_widget_set_visible (viewer_widget ("scheduled"), pending);
+	gtk_widget_set_visible (viewer_widget ("paned1"), !pending);
+	gtk_widget_set_visible (viewer_widget ("status_area"), !pending);
+	gtk_widget_set_visible (viewer_widget ("button_install"), !pending);
+	gtk_widget_set_visible (viewer_widget ("button_offline"), !pending);
+	gtk_widget_set_visible (viewer_widget ("cancel_schedule"), update);
+	if (!pending)
+		return FALSE;
+
+	list = g_string_new (NULL);
+	gtk_header_bar_set_subtitle (GTK_HEADER_BAR (viewer_widget ("headerbar")), NULL);
+	gtk_label_set_text (GTK_LABEL (viewer_widget ("schedule_title")),
+			    update ? _("Updates scheduled for the next restart") :
+			    _("Another system operation is scheduled for the next restart."));
+	if (update) {
+		g_auto(GStrv) ids = pk_offline_get_prepared_ids (NULL);
+		for (guint i = 0; ids && ids[i]; i++) {
+			g_auto(GStrv) parts = pk_package_id_split (ids[i]);
+			if (parts)
+				g_string_append_printf (list, "%s  %s  (%s)\n", parts[PK_PACKAGE_ID_NAME],
+							parts[PK_PACKAGE_ID_VERSION], parts[PK_PACKAGE_ID_ARCH]);
+		}
+		if (list->len == 0)
+			g_string_append (list, _("Could not read the prepared package list."));
+	}
+	gtk_text_buffer_set_text (gtk_text_view_get_buffer (GTK_TEXT_VIEW (viewer_widget ("scheduled_packages"))),
+				  list->str, -1);
+	return TRUE;
+}
+
+/* The offline API waits for polkit. Keep that wait off the GTK thread. */
+static void
+offline_worker (GTask *job, gpointer source, gpointer data, GCancellable *cancel)
+{
+	g_autoptr(GError) error = NULL;
+	gboolean ok = data ? gpk_offline_schedule (data, cancel, &error) :
+			     gpk_offline_cancel (cancel, &error);
+	if (ok)
+		g_task_return_boolean (job, TRUE);
+	else
+		g_task_return_error (job, g_steal_pointer (&error));
+}
+
+static void
+offline_finished (GObject *source, GAsyncResult *result, gpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	gboolean scheduling = g_task_get_task_data (G_TASK (result)) != NULL;
+
+	ignore_updates_changed = FALSE;
+	gtk_widget_set_sensitive (viewer_widget ("cancel_schedule"), TRUE);
+	gtk_window_set_deletable (GTK_WINDOW (viewer_widget ("dialog_updates")), TRUE);
+	gpk_update_viewer_packages_set_sensitive (TRUE);
+	if (!g_task_propagate_boolean (G_TASK (result), &error))
+		gpk_update_viewer_error_dialog (scheduling ? _("Could not schedule updates") :
+						_("Could not cancel scheduled updates"), NULL, error->message);
+	gpk_update_viewer_get_new_update_array ();
+}
+
+static void
+change_schedule (gchar **ids)
+{
+	g_autoptr(GTask) job = g_task_new (NULL, cancellable, offline_finished, NULL);
+	ignore_updates_changed = TRUE;
+	gtk_widget_set_sensitive (viewer_widget ("cancel_schedule"), FALSE);
+	gtk_window_set_deletable (GTK_WINDOW (viewer_widget ("dialog_updates")), FALSE);
+	if (ids) {
+		gtk_header_bar_set_subtitle (GTK_HEADER_BAR (viewer_widget ("headerbar")), _("Scheduling updates…"));
+		g_task_set_task_data (job, ids, (GDestroyNotify) g_strfreev);
+	}
+	g_task_run_in_thread (job, offline_worker);
+}
+
+static void
+cancel_schedule_cb (GtkButton *button, gpointer data)
+{
+	if (!ignore_updates_changed)
+		change_schedule (NULL);
+}
+
 static void
 gpk_update_viewer_update_packages_cb (PkTask *_task, GAsyncResult *res, gpointer user_data)
 {
@@ -496,6 +652,8 @@ gpk_update_viewer_update_packages_cb (PkTask *_task, GAsyncResult *res, gpointer
 out:
 	/* no longer updating */
 	ignore_updates_changed = FALSE;
+	gtk_widget_set_sensitive (viewer_widget ("button_offline"),
+				  gtk_widget_get_sensitive (viewer_widget ("button_install")));
 }
 
 static GSList *active_rows = NULL;
@@ -1034,7 +1192,7 @@ gpk_update_viewer_get_install_package_ids (void)
 	treeview = GTK_TREE_VIEW(gtk_builder_get_object (builder, "treeview_updates"));
 	model = gtk_tree_view_get_model (treeview);
 
-	array = g_ptr_array_new ();
+	array = g_ptr_array_new_with_free_func (g_free);
 
 	/* get the first iter in the array */
 	valid = gtk_tree_model_get_iter_first (model, &iter);
@@ -1075,12 +1233,62 @@ gpk_update_viewer_get_install_package_ids (void)
 }
 
 static void
+gpk_update_viewer_download_cb (PkTask *download, GAsyncResult *res, gpointer user_data)
+{
+	g_auto(GStrv) offline_ids = user_data;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(PkError) error_code = NULL;
+	g_autoptr(PkResults) results = pk_task_generic_finish (download, res, &error);
+	gboolean cancelled = g_cancellable_is_cancelled (download_cancel);
+
+	g_clear_handle_id (&active_row_timeout_id, g_source_remove);
+	g_slist_free_full (active_rows, (GDestroyNotify) gtk_tree_row_reference_free);
+	active_rows = NULL;
+	gtk_widget_set_sensitive (viewer_widget ("treeview_updates"), TRUE);
+	g_clear_object (&download_cancel);
+	gtk_widget_set_has_tooltip (viewer_widget ("button_offline"), TRUE);
+	gtk_button_set_label (GTK_BUTTON (viewer_widget ("button_offline")), _("Install on Next _Restart"));
+	gtk_widget_set_sensitive (viewer_widget ("button_offline"), FALSE);
+	if (results)
+		error_code = pk_results_get_error_code (results);
+	if (!cancelled && results && !error_code &&
+	    pk_results_get_exit_code (results) == PK_EXIT_ENUM_SUCCESS) {
+		change_schedule (g_steal_pointer (&offline_ids));
+		return;
+	}
+	if (!cancelled && !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED) &&
+	    !g_error_matches (error, PK_CLIENT_ERROR, PK_CLIENT_ERROR_DECLINED_SIMULATION))
+		gpk_update_viewer_error_dialog (_("Could not download updates"),
+						_("No updates were scheduled."),
+						error_code ? pk_error_get_details (error_code) :
+						error ? error->message : _("PackageKit did not complete the download."));
+	ignore_updates_changed = FALSE;
+	gpk_update_viewer_packages_set_sensitive (TRUE);
+	gpk_update_viewer_get_new_update_array ();
+}
+
+static void
 gpk_update_viewer_button_install_cb (GtkWidget *widget, gpointer user_data)
 {
 	GtkTreeSelection *selection;
 	g_autoptr(GPtrArray) array = NULL;
 	GtkTreeView *treeview;
 	g_auto(GStrv) package_ids = NULL;
+	gboolean offline = widget == viewer_widget ("button_offline");
+
+	if (offline && download_cancel) {
+		gtk_widget_set_sensitive (widget, FALSE);
+		g_cancellable_cancel (download_cancel);
+		return;
+	}
+	if (ignore_updates_changed || show_schedule ())
+		return;
+
+	array = gpk_update_viewer_get_install_package_ids ();
+	if (array->len == 0)
+		return;
+	package_ids = pk_ptr_array_to_strv (array);
+	ignore_updates_changed = TRUE;
 
 	/* hide the upgrade viewbox from now on */
 	widget = GTK_WIDGET(gtk_builder_get_object (builder, "viewport_upgrade"));
@@ -1091,7 +1299,7 @@ gpk_update_viewer_button_install_cb (GtkWidget *widget, gpointer user_data)
 
 	g_debug ("Doing the package updates");
 
-	/* no not allow to be unclicked at install time */
+	/* Freeze selection during the transaction. */
 	gpk_update_viewer_packages_set_sensitive (FALSE);
 
 	/* disable button */
@@ -1103,17 +1311,28 @@ gpk_update_viewer_button_install_cb (GtkWidget *widget, gpointer user_data)
 	selection = gtk_tree_view_get_selection (treeview);
 	gtk_tree_selection_unselect_all (selection);
 
-	/* get the list of updates */
-	array = gpk_update_viewer_get_install_package_ids ();
-	package_ids = pk_ptr_array_to_strv (array);
+	/* Keep the download-only flag isolated from the live install task. */
+	gtk_widget_set_sensitive (viewer_widget ("button_offline"), offline);
+	if (offline) {
+		g_autoptr(PkTask) download = PK_TASK (gpk_task_new ());
+
+		gtk_widget_set_sensitive (viewer_widget ("treeview_updates"), FALSE);
+		pk_task_set_only_download (download, TRUE);
+		download_cancel = g_cancellable_new ();
+		gtk_button_set_label (GTK_BUTTON (viewer_widget ("button_offline")), _("_Cancel Download"));
+		gtk_widget_set_has_tooltip (viewer_widget ("button_offline"), FALSE);
+		gtk_header_bar_set_subtitle (GTK_HEADER_BAR (viewer_widget ("headerbar")), _("Downloading updates…"));
+		pk_task_update_packages_async (download, package_ids, download_cancel,
+					       (PkProgressCallback) gpk_update_viewer_progress_cb, NULL,
+					       (GAsyncReadyCallback) gpk_update_viewer_download_cb, package_ids);
+		package_ids = NULL; /* owned by the download callback */
+		return;
+	}
 
 	/* the backend is able to do UpdatePackages */
 	pk_task_update_packages_async (task, package_ids, cancellable,
 				       (PkProgressCallback) gpk_update_viewer_progress_cb, NULL,
 				       (GAsyncReadyCallback) gpk_update_viewer_update_packages_cb, NULL);
-
-	/* from now on ignore updates-changed signals */
-	ignore_updates_changed = TRUE;
 }
 
 static void
@@ -1268,6 +1487,8 @@ gpk_update_viewer_reconsider_info (void)
 	g_autofree gchar *text_markup = NULL;
 	PkNetworkEnum state;
 
+	if (ignore_updates_changed || gtk_widget_get_visible (viewer_widget ("scheduled")))
+		return;
 	/* update global state */
 	gpk_update_viewer_update_global_state ();
 
@@ -1290,6 +1511,7 @@ gpk_update_viewer_reconsider_info (void)
 	/* action button */
 	widget = GTK_WIDGET(gtk_builder_get_object (builder, "button_install"));
 	gtk_widget_set_sensitive (widget, (number_total > 0));
+	gtk_widget_set_sensitive (viewer_widget ("button_offline"), number_total > 0);
 
 	/* sensitive */
 	widget = GTK_WIDGET(gtk_builder_get_object (builder, "scrolledwindow_updates"));
@@ -2393,10 +2615,6 @@ gpk_update_viewer_get_updates_cb (PkClient *client, GAsyncResult *res, gpointer 
 					     (GAsyncReadyCallback) gpk_update_viewer_get_details_cb, NULL);
 	}
 
-	/* are now able to do action */
-	widget = GTK_WIDGET(gtk_builder_get_object (builder, "button_install"));
-	gtk_widget_set_sensitive (widget, TRUE);
-
 	/* set info */
 	gpk_update_viewer_reconsider_info ();
 }
@@ -2407,6 +2625,12 @@ gpk_update_viewer_get_new_update_array (void)
 	GtkWidget *widget;
 	g_autofree gchar *text = NULL;
 	PkBitfield filter = PK_FILTER_ENUM_NONE;
+
+	if (ignore_updates_changed || show_schedule ())
+		return;
+	gtk_widget_set_sensitive (viewer_widget ("button_install"), FALSE);
+	gtk_widget_set_sensitive (viewer_widget ("button_offline"), FALSE);
+	gtk_header_bar_set_subtitle (GTK_HEADER_BAR (viewer_widget ("headerbar")), NULL);
 
 	/* clear all widgets */
 	gtk_tree_store_clear (array_store_updates);
@@ -2889,6 +3113,10 @@ gpk_update_viewer_application_startup_cb (GtkApplication *_application, gpointer
 	gtk_widget_set_sensitive (widget, FALSE);
 	g_signal_connect (widget, "clicked",
 			  G_CALLBACK (gpk_update_viewer_button_install_cb), NULL);
+	g_signal_connect (viewer_widget ("button_offline"), "clicked",
+			  G_CALLBACK (gpk_update_viewer_button_install_cb), NULL);
+	g_signal_connect (viewer_widget ("cancel_schedule"), "clicked",
+			  G_CALLBACK (cancel_schedule_cb), NULL);
 
 	/* sensitive */
 	widget = GTK_WIDGET(gtk_builder_get_object (builder, "scrolledwindow_updates"));
@@ -2942,6 +3170,7 @@ gpk_update_viewer_application_startup_cb (GtkApplication *_application, gpointer
 	gtk_box_reorder_child (GTK_BOX(widget), info_mobile, 1);
 	gtk_box_pack_start (GTK_BOX(widget), info_updates, FALSE, FALSE, 3);
 
+	show_schedule ();
 	/* show window */
 	gtk_widget_show (main_window);
 }
@@ -3003,6 +3232,10 @@ main (int argc, char *argv[])
 	/* run */
 	status = g_application_run (G_APPLICATION (application), argc, argv);
 
+	if (download_cancel) {
+		g_cancellable_cancel (download_cancel);
+		g_clear_object (&download_cancel);
+	}
 	/* we might have visual stuff running, close it down */
 	g_cancellable_cancel (cancellable);
 

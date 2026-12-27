@@ -213,7 +213,7 @@
           </packing>
         </child>
         <child>
-          <object class="GtkBox">
+          <object class="GtkBox" id="status_area">
             <property name="visible">True</property>
             <property name="can-focus">False</property>
             <property name="orientation">vertical</property>
@@ -308,6 +308,43 @@
             <property name="position">4</property>
           </packing>
         </child>
+        <child>
+          <object class="GtkBox" id="scheduled">
+            <property name="orientation">vertical</property>
+            <property name="spacing">12</property>
+            <property name="vexpand">True</property>
+            <child>
+              <object class="GtkLabel" id="schedule_title">
+                <property name="visible">True</property>
+                <property name="wrap">True</property>
+                <attributes>
+                  <attribute name="weight" value="bold"/>
+                </attributes>
+              </object>
+            </child>
+            <child>
+              <object class="GtkScrolledWindow">
+                <property name="visible">True</property>
+                <property name="vexpand">True</property>
+                <child>
+                  <object class="GtkTextView" id="scheduled_packages">
+                    <property name="visible">True</property>
+                    <property name="editable">False</property>
+                    <property name="left-margin">12</property>
+                    <property name="top-margin">12</property>
+                  </object>
+                </child>
+              </object>
+            </child>
+            <child>
+              <object class="GtkButton" id="cancel_schedule">
+                <property name="label" translatable="yes">_Cancel Scheduled Update</property>
+                <property name="use-underline">True</property>
+                <property name="halign">center</property>
+              </object>
+            </child>
+          </object>
+        </child>
       </object>
     </child>
     <child type="titlebar">
@@ -316,6 +353,15 @@
         <property name="can-focus">False</property>
         <property name="title" translatable="yes">Package Updater</property>
         <property name="show-close-button">True</property>
+        <child>
+          <object class="GtkButton" id="button_offline">
+            <property name="label" translatable="yes">Install on Next _Restart</property>
+            <property name="visible">True</property>
+            <property name="sensitive">False</property>
+            <property name="use-underline">True</property>
+            <property name="tooltip-text" translatable="yes">Download the selected updates now and install them the next time you restart.</property>
+          </object>
+        </child>
         <child>
           <object class="GtkButton" id="button_install">
             <property name="label" translatable="yes">_Install Updates</property>
